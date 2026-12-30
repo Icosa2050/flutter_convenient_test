@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:convenient_test_dev/src/functions/binding.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -18,6 +19,7 @@ void main() {
     binding.scheduleFrame();
     await _nextGap(binding);
     await _nextGap(binding);
+    expect(binding.schedulerPhase, SchedulerPhase.idle);
     expect(binding.hasScheduledFrame, isTrue);
   }
 
@@ -46,52 +48,75 @@ void main() {
     expect(await _ends(binding, t.pump(duration)), isTrue);
   });
 
-  testWidgets('a pump in the gap fails with the error the draw throws', (
+  testWidgets(
+    'a pump in the gap fails when the skipped draw cannot request a frame',
+    (t) async {
+      binding.handleBeginFrame(null);
+      Object? pumpError;
+      final pumped = t.pump().then<void>(
+        (_) {},
+        onError: (Object error) => pumpError = error,
+      );
+      binding.platformDispatcher.failNextFrameRequest = true;
+      expectSync(binding.handleDrawFrame, throwsA(same(_requestError)));
+      expect(await _ends(binding, pumped), isTrue);
+      expect(pumpError, same(_requestError));
+
+      await t.pumpWidget(const SizedBox(key: Key('after')));
+      expect(find.byKey(const Key('after')), findsOneWidget);
+    },
+  );
+
+  testWidgets('a pump in the gap of a drawn frame ends with that draw', (
     t,
   ) async {
-    binding.handleBeginFrame(null);
-    Object? pumpError;
-    final pumped = t.pump().then<void>(
-      (_) {},
-      onError: (Object error) => pumpError = error,
-    );
-    binding.platformDispatcher.failNextFrameRequest = true;
-    expectSync(binding.handleDrawFrame, throwsA(same(_drawError)));
-    expect(await _ends(binding, pumped), isTrue);
-    expect(pumpError, same(_drawError));
-
-    await t.pumpWidget(const SizedBox(key: Key('after')));
-    expect(find.byKey(const Key('after')), findsOneWidget);
-  });
-
-  testWidgets('a pump in the gap ends when the frame reports an error', (
-    t,
-  ) async {
-    await t.pumpWidget(const SizedBox());
-    final framePolicy = binding.framePolicy;
-    addTearDown(() => binding.framePolicy = framePolicy);
-    binding.framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
-    binding.scheduleFrameCallback((_) => throw _frameError);
+    await t.pumpWidget(const SizedBox.expand());
+    // The binding draws the next frame to show the simulated pointer.
+    final pointer = await t.startGesture(Offset.zero);
     await _nextGap(binding);
-    expect(t.takeException(), same(_frameError));
-    await t.pumpWidget(const SizedBox(key: Key('inGap')));
+    expect(binding.schedulerPhase, SchedulerPhase.midFrameMicrotasks);
 
-    expect(find.byKey(const Key('inGap')), findsOneWidget);
-    expect(await _ends(binding, t.pump()), isTrue);
+    await t.pumpWidget(const _TwoStates());
+    expect(find.byKey(const Key('first')), findsOneWidget);
+    await t.pump();
+    expect(find.byKey(const Key('second')), findsOneWidget);
+    await pointer.up();
   });
 
   testWidgets('a pump outside the gap takes exactly one frame', (t) async {
     await t.pumpWidget(const SizedBox());
     await Future<void>.delayed(const Duration(milliseconds: 100));
-    final begun = binding.begunFrames;
+    final begun = binding.begunFrameCount;
     await t.pump();
 
-    expect(binding.begunFrames, begun + 1);
+    expect(binding.begunFrameCount, begun + 1);
   });
 }
 
-final _drawError = StateError('draw');
-final _frameError = StateError('frame callback');
+/// Shows its first state for one frame, then corrects itself.
+class _TwoStates extends StatefulWidget {
+  const _TwoStates();
+
+  @override
+  State<_TwoStates> createState() => _TwoStatesState();
+}
+
+class _TwoStatesState extends State<_TwoStates> {
+  var _state = 'first';
+
+  @override
+  void initState() {
+    super.initState();
+    SchedulerBinding.instance.addPostFrameCallback(
+      (_) => setState(() => _state = 'second'),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(key: Key(_state));
+}
+
+final _requestError = StateError('frame request');
 
 Future<void> _nextGap(_Binding binding) {
   final gap = Completer<void>();
@@ -120,18 +145,10 @@ Future<bool> _ends(_Binding binding, Future<void> future) async {
 }
 
 final class _Binding extends MyIntegrationTestWidgetsFlutterBinding {
-  var begunFrames = 0;
-
   late final _dispatcher = _Dispatcher();
 
   @override
   _Dispatcher get platformDispatcher => _dispatcher;
-
-  @override
-  void handleBeginFrame(Duration? rawTimeStamp) {
-    begunFrames += 1;
-    super.handleBeginFrame(rawTimeStamp);
-  }
 }
 
 final class _Dispatcher extends TestPlatformDispatcher {
@@ -143,7 +160,7 @@ final class _Dispatcher extends TestPlatformDispatcher {
   void scheduleFrame() {
     if (failNextFrameRequest) {
       failNextFrameRequest = false;
-      throw _drawError;
+      throw _requestError;
     }
     super.scheduleFrame();
   }

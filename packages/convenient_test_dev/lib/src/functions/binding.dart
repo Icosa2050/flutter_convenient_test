@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/gestures.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
@@ -27,22 +28,30 @@ class MyIntegrationTestWidgetsFlutterBinding
     super.handlePointerEvent(event);
   }
 
-  bool _isBetweenBeginAndDraw = false;
+  /// How many frames the engine has begun, including those this binding skips.
+  ///
+  /// While [hasScheduledFrame] is true, a count that stands still means that no
+  /// frame arrives.
+  int get begunFrameCount => _begunFrameCount;
+  int _begunFrameCount = 0;
+
+  bool _isInSkippedFrame = false;
   Completer<void>? _drawEnded;
 
   @override
   void handleBeginFrame(Duration? rawTimeStamp) {
-    // Set first: this call decides whether the frame is skipped, and the engine
-    // calls handleDrawFrame even when it throws.
-    _isBetweenBeginAndDraw = true;
+    _begunFrameCount += 1;
     super.handleBeginFrame(rawTimeStamp);
+    // The scheduler does not hear of a skipped frame. In a drawn one it waits
+    // in midFrameMicrotasks for the draw.
+    _isInSkippedFrame = schedulerPhase == SchedulerPhase.idle;
   }
 
   @override
   void handleDrawFrame() {
     final drawEnded = _drawEnded;
     _drawEnded = null;
-    _isBetweenBeginAndDraw = false;
+    _isInSkippedFrame = false;
     try {
       super.handleDrawFrame();
     } catch (error, stackTrace) {
@@ -52,20 +61,20 @@ class MyIntegrationTestWidgetsFlutterBinding
     drawEnded?.complete();
   }
 
-  /// Waits for the current frame to end when called between its begin and draw.
+  /// Waits for the current frame to end when called in a skipped frame.
   ///
-  /// The engine flushes microtasks there, so a test that awaits a platform
-  /// message can resume in the middle of a frame.
-  /// LiveTestWidgetsFlutterBinding may have decided to skip that frame. Its
-  /// handleDrawFrame would then complete this pump without drawing and without
-  /// requesting another frame, while hasScheduledFrame stays true: the next
-  /// pump would request none either and never end.
+  /// The engine flushes microtasks between the begin and the draw of a frame,
+  /// so a test that awaits a platform message can resume there. When
+  /// LiveTestWidgetsFlutterBinding skips that frame, its handleDrawFrame would
+  /// complete this pump without drawing and without requesting another frame,
+  /// while hasScheduledFrame stays true: the next pump would request none
+  /// either and never end. A frame that is drawn completes the pump itself.
   @override
   Future<void> pump([
     Duration? duration,
     EnginePhase newPhase = EnginePhase.sendSemanticsUpdate,
   ]) {
-    if (!_isBetweenBeginAndDraw) return super.pump(duration, newPhase);
+    if (!_isInSkippedFrame) return super.pump(duration, newPhase);
     final drawEnded = _drawEnded ??= Completer<void>();
     return TestAsyncUtils.guard<void>(() async {
       await drawEnded.future;
