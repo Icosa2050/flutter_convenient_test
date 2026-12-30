@@ -1,3 +1,4 @@
+export 'src/functions/binding.dart';
 export 'src/functions/command.dart';
 export 'src/functions/entrypoint.dart';
 export 'src/functions/execution_env.dart';
